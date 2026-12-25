@@ -1,8 +1,8 @@
-name: PBS News Studio build (from zip)
+name: PBS News Studio - Android APK and Windows
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -10,72 +10,217 @@ permissions:
 
 jobs:
   test:
+    name: Test PBS News Studio
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@v7
 
-      - name: Unpack project zip
+      - name: Unpack project ZIP
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t zips < <(ls -1 *.zip 2>/dev/null || true)
+          mapfile -t zips < <(find . -maxdepth 1 -type f -iname '*.zip' -printf '%f\n' | sort)
           if [ "${#zips[@]}" -ne 1 ]; then
-            echo "Expected exactly one project zip in the repo root, found ${#zips[@]}."; exit 1
+            echo "Expected exactly one project ZIP in the repository root; found ${#zips[@]}."
+            exit 1
           fi
-          rm -rf unpacked && mkdir unpacked
-          unzip -q "${zips[0]}" -d unpacked
-          src="$(find unpacked -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-          cp -a "$src"/. .
-          rm -rf unpacked
-          test -f pbs/main.py && test -f requirements-dev.txt
 
-      - uses: actions/setup-python@v5
+          rm -rf unpacked
+          mkdir -p unpacked
+          unzip -q "${zips[0]}" -d unpacked
+
+          mapfile -t roots < <(find unpacked -mindepth 1 -maxdepth 1 -type d -print)
+          if [ "${#roots[@]}" -ne 1 ]; then
+            echo "Expected the ZIP to contain one top-level project folder; found ${#roots[@]}."
+            exit 1
+          fi
+
+          cp -a "${roots[0]}"/. .
+          rm -rf unpacked
+
+          test -f pbs/main.py
+          test -f requirements-dev.txt
+          test -f android/app/build.gradle
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: pip
           cache-dependency-path: requirements-dev.txt
 
-      - name: Install dependencies
-        run: pip install -r requirements-dev.txt
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
 
       - name: Run tests
-        run: pytest -q
+        run: python -m pytest -q
+
+  android:
+    name: Build native Android APK
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Unpack project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t zips < <(find . -maxdepth 1 -type f -iname '*.zip' -printf '%f\n' | sort)
+          if [ "${#zips[@]}" -ne 1 ]; then
+            echo "Expected exactly one project ZIP in the repository root; found ${#zips[@]}."
+            exit 1
+          fi
+
+          rm -rf unpacked
+          mkdir -p unpacked
+          unzip -q "${zips[0]}" -d unpacked
+
+          mapfile -t roots < <(find unpacked -mindepth 1 -maxdepth 1 -type d -print)
+          if [ "${#roots[@]}" -ne 1 ]; then
+            echo "Expected the ZIP to contain one top-level project folder; found ${#roots[@]}."
+            exit 1
+          fi
+
+          cp -a "${roots[0]}"/. .
+          rm -rf unpacked
+
+          test -f android/settings.gradle
+          test -f android/build.gradle
+          test -f android/app/build.gradle
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android API 35
+        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+          cache-provider: basic
+
+      - name: Build debug APK
+        run: gradle --no-daemon --stacktrace -p android clean assembleDebug
+
+      - name: Check APK exists
+        run: test -f android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: PBS-News-Studio-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
 
   windows:
+    name: Build Windows desktop application
     needs: test
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@v7
 
-      - name: Unpack project zip
+      - name: Unpack project ZIP
         shell: pwsh
         run: |
-          $zips = @(Get-ChildItem -Path . -Filter *.zip -File)
-          if ($zips.Count -ne 1) { throw "Expected exactly one project zip in the repo root, found $($zips.Count)." }
-          Expand-Archive -Path $zips[0].FullName -DestinationPath unpacked -Force
-          $src = Get-ChildItem -Path unpacked -Directory | Select-Object -First 1
-          Copy-Item -Path (Join-Path $src.FullName '*') -Destination . -Recurse -Force
-          Remove-Item -Recurse -Force unpacked
-          if (-not (Test-Path 'pbs\main.py')) { throw 'pbs\main.py is missing from the zip.' }
+          $zips = @(Get-ChildItem -Path . -Filter '*.zip' -File)
+          if ($zips.Count -ne 1) {
+            throw "Expected exactly one project ZIP in the repository root; found $($zips.Count)."
+          }
 
-      - uses: actions/setup-python@v5
+          if (Test-Path 'unpacked') {
+            Remove-Item 'unpacked' -Recurse -Force
+          }
+          Expand-Archive -Path $zips[0].FullName -DestinationPath 'unpacked' -Force
+
+          $roots = @(Get-ChildItem -LiteralPath 'unpacked' -Directory -Force)
+          if ($roots.Count -ne 1) {
+            throw "Expected the ZIP to contain one top-level project folder; found $($roots.Count)."
+          }
+
+          Get-ChildItem -LiteralPath $roots[0].FullName -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination . -Recurse -Force
+          }
+          Remove-Item 'unpacked' -Recurse -Force
+
+          if (-not (Test-Path 'pbs\main.py')) { throw 'pbs\main.py is missing from the ZIP.' }
+          if (-not (Test-Path 'pbs\static')) { throw 'pbs\static is missing from the ZIP.' }
+          if (-not (Test-Path 'requirements-dev.txt')) { throw 'requirements-dev.txt is missing from the ZIP.' }
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-          cache: pip
-          cache-dependency-path: requirements-dev.txt
 
-      - name: Install dependencies
-        run: pip install -r requirements-dev.txt
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
 
-      - name: Build Windows app
-        run: pyinstaller --noconfirm --clean --name PBSNewsStudio --onedir --add-data "pbs/static;pbs/static" pbs/main.py
+      - name: Create Windows server launcher
+        shell: pwsh
+        run: |
+          @'
+          import threading
+          import time
+          import webbrowser
 
-      - name: Upload Windows app
-        uses: actions/upload-artifact@v4
+          import uvicorn
+          from pbs.main import app
+
+          def open_studio_in_browser():
+              time.sleep(1.5)
+              webbrowser.open("http://127.0.0.1:8000")
+
+          if __name__ == "__main__":
+              threading.Thread(target=open_studio_in_browser, daemon=True).start()
+              uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
+          '@ | Set-Content -Path 'scripts/windows_entry.py' -Encoding utf8
+
+      - name: Build Windows application
+        run: |
+          python -m PyInstaller --noconfirm --clean --name PBSNewsStudio --onedir --paths . --add-data "pbs/static;pbs/static" --collect-all uvicorn --collect-all fastapi --collect-all starlette scripts/windows_entry.py
+
+      - name: Add Windows instructions and package
+        shell: pwsh
+        run: |
+          @'
+          PBS NEWS STUDIO - WINDOWS
+
+          1. Extract this ZIP file to a folder.
+          2. Run PBSNewsStudio.exe.
+          3. The studio dashboard opens at http://127.0.0.1:8000.
+          4. Keep PBSNewsStudio.exe running while other devices use this laptop as the studio host.
+
+          IMPORTANT:
+          The Android native app requires a trusted HTTPS server address.
+          This Windows build starts the local backend over HTTP on port 8000.
+          Configure HTTPS through a trusted reverse proxy or deploy the backend to an HTTPS host before connecting the Android app.
+          Do not expose the local HTTP server directly to the public internet.
+          '@ | Set-Content -Path 'dist/PBSNewsStudio/README-Windows.txt' -Encoding utf8
+
+          Compress-Archive -Path 'dist/PBSNewsStudio' -DestinationPath 'dist/PBS-News-Studio-Windows.zip' -Force
+
+      - name: Upload Windows application
+        uses: actions/upload-artifact@v7
         with:
           name: PBS-News-Studio-Windows
-          path: dist/PBSNewsStudio/
+          path: dist/PBS-News-Studio-Windows.zip
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
